@@ -56,6 +56,140 @@ Now both sides know how to find each other, so they open a direct encrypted tunn
 
 The coordination server is a matchmaker, not a middleman: it hands out public keys and addresses, then gets out of the way.
 
+## 2b. How two devices actually meet
+
+The section above glosses over the hard part. Here is the real mechanism.
+
+### What gets registered
+
+Each device tells the coordination server where it can currently be found:
+
+```
+  What the coordination server stores about your Pi
+  ┌──────────────────────────────────────────────────┐
+  │  device name   home-server                       │
+  │  owner         your Tailscale account            │
+  │  public key    (the lock; the Pi keeps the key)  │
+  │  tailnet IP    100.x.x.x                         │
+  │  reachable at  73.21.x.x:41641   ← your home     │
+  │                192.168.1.50:41641  (local)       │
+  └──────────────────────────────────────────────────┘
+          ↑ updated whenever the device moves networks
+```
+
+So yes — your home's public address is recorded, and it changes as devices roam. What is never recorded is anything inside the tunnel: the private key never leaves the device.
+
+### An outgoing packet props a door open
+
+Your router keeps a table of conversations in progress. When the Pi sends anything out:
+
+```
+ Pi 192.168.1.50:41641  ──▶  router  ──▶  internet
+
+ Router writes a note to itself:
+ ┌──────────────────────────────────────────────────────┐
+ │ NAT table                                            │
+ │  73.21.x.x:41641  ⟷  192.168.1.50:41641   (the Pi)   │
+ └──────────────────────────────────────────────────────┘
+          ▲
+          └─ "if a reply comes back to this address+port,
+              forward it to the Pi"
+```
+
+That entry **is a hole in your firewall**. It is how every reply to every web request you make finds its way back to you.
+
+```
+ Port forwarding:   permanent hole, opened by the admin, anyone may walk in
+ NAT table entry:   temporary hole, opened by the device, only for the
+                    conversation it just started
+```
+
+Tailscale's insight: that temporary hole is enough.
+
+### Meeting in the middle (NAT hole punching)
+
+A phone on mobile data trying to reach the Pi at home. Both sides block incoming connections.
+
+```
+ ① Both dial OUT to the coordination server (allowed, like loading a website)
+
+     🥧 Pi ──────▶ ☁️  ◀────── 📱 phone
+     "I'm at 73.21.x.x:41641"   "I'm at 24.90.x.x:38200"
+
+
+ ② The server tells each about the other (matchmaking)
+
+     🥧 Pi ◀────── ☁️  ──────▶ 📱 phone
+     "phone is at              "Pi is at
+      24.90.x.x:38200"          73.21.x.x:41641"
+
+
+ ③ Both fire packets AT THE SAME TIME, outbound
+
+     🥧 Pi ──packet──▶ 🔒router          🔒router ◀──packet── 📱 phone
+            (opens Pi's hole)              (opens phone's hole)
+
+     Each packet looks "incoming" to the far router…
+     …but it arrives at a hole that side just opened.
+     Both get through. 🎉
+
+
+ ④ Direct tunnel; the coordination server steps away
+
+     🥧 Pi ══════════ encrypted, direct ══════════ 📱 phone
+```
+
+The timing is why a coordination server has to exist at all: somebody must tell both sides "go now, and here is where to aim". Devices keep a quiet connection to it open so they can be told "someone wants to talk to you" without anything being forwarded on your router.
+
+### Three reasons this is not port forwarding
+
+|  | Port forwarding | Tailscale |
+|---|---|---|
+| **Who opens the hole** | You, in the router admin page | The device itself, from inside, on demand |
+| **How long it lasts** | Forever, until you remove it | Seconds of idleness; reopened as needed |
+| **Who may use it** | Anyone on the internet who finds the port | On most routers, only the one peer address it was opened for |
+| **What's behind it** | Whatever your app's login happens to be | WireGuard: a packet not signed by a known key is dropped before your app ever sees it |
+
+The last row matters most. Even if a stranger hit the exact address and port at the exact moment, they would be talking to a cryptographic doorman, not to your app.
+
+### When hole punching fails
+
+Some networks (strict corporate Wi-Fi, certain mobile carriers) refuse to cooperate:
+
+```
+ 🥧 Pi ══▶ ☁️ DERP relay ══▶ 📱 phone
+           Tailscale's server passes along
+           encrypted bytes it cannot read
+```
+
+Slower, still private. Tailscale keeps looking for a direct path and switches over silently when it finds one.
+
+### Roaming, in practice
+
+```
+ at home   → both devices are on 192.168.1.x
+             they talk over the LAN; nothing leaves the house
+
+ on 5G     → phone re-registers its new address, hole punches
+             reconnected in about a second
+
+ on hotel  → direct path blocked, falls back to DERP relay
+   Wi-Fi     still works, slightly slower
+```
+
+The `https://home-server….ts.net` address never changes through any of it.
+
+### What the coordination server can and cannot see
+
+| It knows | It cannot see |
+|---|---|
+| Your device names | Anything inside the tunnel |
+| Your devices' public keys | Your app, your data, your passwords |
+| Their public IPs, so roughly their city | Your private keys |
+| Which of your devices talk, and when | |
+
+That is real metadata, and worth knowing about. [Headscale](https://github.com/juanfont/headscale) is an open-source replacement for the coordination server if you would rather run the address book yourself.
+
 ## 3. The tailnet
 
 Every device you sign in becomes a member of one private network ("your tailnet"), each with a stable address that works from anywhere:
